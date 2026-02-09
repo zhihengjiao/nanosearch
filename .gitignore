@@ -1,0 +1,30 @@
+# Bazel
+bazel-*
+.bazelrc.user
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+dist/
+build/
+proto_gen/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Data
+data/collection.tsv
+data/dense_index/
+
+# Docker
+.docker/
+
+# OS
+.DS_Store
+Thumbs.db
+.claude/

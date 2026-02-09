@@ -1,0 +1,44 @@
+server:
+  http_port: 8080
+  metrics_port: 9090
+  total_timeout_ms: 500
+
+recall:
+  bm25_addr: "recall-service:50051"
+  dense_addr: "recall-service:50051"
+  bm25_top_k: 1000
+  dense_top_k: 1000
+  parallel: true
+  timeout_ms: 50
+
+fusion:
+  method: rrf
+  rrf_k: 60
+
+coarse_rank:
+  addr: "rank-service:50052"
+  input_size: 1000
+  output_size: 100
+  timeout_ms: 120
+
+fine_rank:
+  addr: "rank-service:50052"
+  input_size: 100
+  output_size: 20
+  timeout_ms: 250
+
+rerank:
+  mmr_lambda: 0.7
+  dedup_threshold: 0.95
+  freshness_boost_days: 7
+  freshness_boost_factor: 1.2
+
+cache:
+  l1_capacity: 5000
+  l1_ttl_seconds: 60
+  l2_ttl_seconds: 300
+  redis_addr: "redis:6379"
+
+circuit_breaker:
+  fail_threshold: 5
+  recover_timeout_seconds: 10

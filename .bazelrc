@@ -1,0 +1,5 @@
+build --cxxopt=-std=c++17
+build --host_cxxopt=-std=c++17
+
+build:release --compilation_mode=opt
+build:release --copt=-O2

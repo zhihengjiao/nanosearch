@@ -1,0 +1,122 @@
+version: "3.8"
+
+services:
+  # --- C++ Search Engine ---
+  search-engine:
+    build:
+      context: .
+      dockerfile: search-engine/Dockerfile
+    ports:
+      - "8080:8080"   # HTTP API
+      - "9090:9090"   # Prometheus metrics
+    depends_on:
+      - recall-service
+      - rank-service
+      - redis
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 1G
+
+  # --- Python Recall Service ---
+  recall-service:
+    build:
+      context: .
+      dockerfile: services/recall/Dockerfile
+    ports:
+      - "50051:50051"
+    volumes:
+      - msmarco-data:/data
+    environment:
+      - GRPC_PORT=50051
+      - GRPC_WORKERS=4
+      - BM25_INDEX_PATH=msmarco-v1-passage
+      - DENSE_INDEX_DIR=/data/dense_index
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: "1.5"
+          memory: 3G
+
+  # --- Python Rank Service ---
+  rank-service:
+    build:
+      context: .
+      dockerfile: services/rank/Dockerfile
+    ports:
+      - "50052:50052"
+    environment:
+      - GRPC_PORT=50052
+      - GRPC_WORKERS=4
+      - COARSE_MODEL=cross-encoder/ms-marco-MiniLM-L-6-v2
+      - FINE_MODEL=cross-encoder/ms-marco-electra-base
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: "1.5"
+          memory: 3G
+
+  # --- Redis ---
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    command: >
+      redis-server
+      --maxmemory 100mb
+      --maxmemory-policy allkeys-lru
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 150M
+
+  # --- Prometheus ---
+  prometheus:
+    image: prom/prometheus:v2.51.0
+    ports:
+      - "9091:9090"
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.retention.time=7d"
+      - "--storage.tsdb.retention.size=1GB"
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 256M
+
+  # --- Grafana ---
+  grafana:
+    image: grafana/grafana:10.4.0
+    ports:
+      - "3000:3000"
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    environment:
+      - GF_SECURITY_ADMIN_USER=admin
+      - GF_SECURITY_ADMIN_PASSWORD=admin
+      - GF_AUTH_ANONYMOUS_ENABLED=true
+      - GF_AUTH_ANONYMOUS_ORG_ROLE=Viewer
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 256M
+
+volumes:
+  msmarco-data:
+  prometheus-data:
+  grafana-data:

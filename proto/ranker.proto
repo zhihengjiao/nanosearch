@@ -1,0 +1,19 @@
+syntax = "proto3";
+package search;
+
+import "recall.proto";
+
+service RankService {
+  rpc CoarseRank(RankRequest) returns (RankResponse);
+  rpc FineRank(RankRequest) returns (RankResponse);
+}
+
+message RankRequest {
+  string query = 1;
+  repeated DocScore candidates = 2;
+}
+
+message RankResponse {
+  repeated DocScore results = 1;
+  int64 latency_us = 2;
+}

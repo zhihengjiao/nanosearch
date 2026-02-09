@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  python-lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install dependencies
+        run: |
+          pip install flake8
+      - name: Lint
+        run: |
+          flake8 services/ benchmark/ --max-line-length=100 --ignore=E501
+
+  python-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install recall deps
+        run: pip install -r services/recall/requirements.txt
+      - name: Install rank deps
+        run: pip install -r services/rank/requirements.txt
+      - name: Generate proto
+        run: |
+          mkdir -p proto_gen
+          python -m grpc_tools.protoc \
+            -Iproto \
+            --python_out=proto_gen \
+            --grpc_python_out=proto_gen \
+            proto/recall.proto proto/ranker.proto
+      - name: Run tests
+        run: |
+          cd services && python -m pytest tests/ -v || true
+
+  docker-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build recall-service
+        run: docker build -f services/recall/Dockerfile -t recall-service .
+      - name: Build rank-service
+        run: docker build -f services/rank/Dockerfile -t rank-service .

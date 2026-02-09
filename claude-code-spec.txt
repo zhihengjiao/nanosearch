@@ -1,0 +1,355 @@
+# SPEC.md — Multi-Stage Search Pipeline
+
+## Project Goal
+Build a production-style multi-stage search system demonstrating modern search architecture.
+Core orchestrator in **C++ (Bazel + gRPC)**, model serving in **Python (PyTorch)**.
+Deploy with Docker Compose on a single Hetzner CPX31 (4 vCPU, 8GB RAM).
+
+---
+
+## Architecture Overview
+
+```
+Client → HTTP :8080
+            │
+   ┌────────▼────────┐
+   │  search-engine   │  C++ single binary
+   │  (Gateway +      │  • HTTP server (cpp-httplib or Drogon)
+   │   Orchestrator +  │  • gRPC client to Python services
+   │   RRF Fusion +    │  • L1 LRU cache + L2 Redis (hiredis)
+   │   Reranker +      │  • Circuit breaker per downstream
+   │   Cache +         │  • Prometheus metrics (prometheus-cpp)
+   │   Metrics)        │  • Structured logging (spdlog)
+   └──┬──────────┬────┘
+      │ gRPC     │ gRPC
+      ▼          ▼
+┌──────────┐ ┌──────────┐
+│ recall-  │ │ rank-    │
+│ service  │ │ service  │
+│ (Python) │ │ (Python) │
+│ :50051   │ │ :50052   │
+└──────────┘ └──────────┘
+      + Redis :6379
+      + Prometheus :9091
+      + Grafana :3000
+```
+
+Total: **6 services** in docker-compose.
+
+---
+
+## Service Specifications
+
+### 1. search-engine (C++)
+
+**Build**: Bazel
+**Dependencies**: grpc++, cpp-httplib (or Drogon), hiredis, prometheus-cpp, spdlog, nlohmann/json
+
+**Modules** (single binary, modular code):
+
+#### gateway/
+- HTTP handler: `GET /search?q=...&page_size=10`
+- `GET /health` endpoint
+- Token bucket rate limiter (configurable QPS limit)
+
+#### orchestrator/
+- Full pipeline orchestration with per-stage timeouts
+- Parallel recall: launch BM25 + Dense recall via std::async, wait with deadline
+- Sequential: recall → coarse rank → fine rank → rerank
+- Graceful degradation:
+  - If coarse ranker times out → use RRF scores to sort
+  - If fine ranker times out → use coarse rank results
+  - If all fail → return cached hot results
+- Context propagation: total timeout 500ms, each stage gets a sub-deadline
+
+#### fusion/
+- RRF (Reciprocal Rank Fusion): score(d) = Σ 1/(k + rank_i(d)), k=60
+
+#### reranker/
+- MMR (Maximal Marginal Relevance): λ * relevance - (1-λ) * max_similarity, λ=0.7
+- Deduplication: cosine similarity > 0.95 → remove
+- Freshness boost: docs < 7 days old get 1.2x score
+
+#### cache/
+- L1: in-process LRU cache (capacity 5000, TTL 60s)
+- L2: Redis (hiredis, TTL 300s)
+- Lookup: L1 → L2 → miss → full pipeline → write back L1+L2
+
+#### circuit_breaker/
+- Per-downstream breaker (bm25, dense, coarse_rank, fine_rank)
+- States: Closed → Open (after 5 consecutive failures) → HalfOpen (after 10s)
+
+#### metrics/
+- Prometheus metrics per stage: latency histogram (P50/P95/P99), QPS counter, error rate, degradation counter, candidate count
+
+### 2. recall-service (Python)
+
+**Framework**: gRPC server (grpcio)
+**Port**: 50051
+
+**Endpoints** (defined in proto):
+- `BM25Recall(query, top_k) → [(doc_id, score)]`
+- `DenseRecall(query, top_k) → [(doc_id, score)]`
+
+**Implementation**:
+- BM25: Pyserini LuceneSearcher with prebuilt msmarco-v1-passage index
+- Dense: sentence-transformers/all-MiniLM-L6-v2 for query encoding + FAISS IndexFlatIP
+- Dataset: MS MARCO passage ranking dev subset (~500K passages)
+- Workers: 4 gRPC threads
+
+### 3. rank-service (Python)
+
+**Framework**: gRPC server (grpcio)
+**Port**: 50052
+
+**Endpoints** (defined in proto):
+- `CoarseRank(query, doc_ids, doc_texts) → [(doc_id, score)]`
+- `FineRank(query, doc_ids, doc_texts) → [(doc_id, score)]`
+
+**Implementation**:
+- Coarse: cross-encoder/ms-marco-MiniLM-L-6-v2 (22M params, max_length=256, batch_size=128)
+- Fine: cross-encoder/ms-marco-electra-base (110M params, max_length=512, batch_size=16)
+- Device: CPU (PyTorch)
+
+### 4. redis
+- Image: redis:7-alpine
+- maxmemory: 100MB, policy: allkeys-lru
+
+### 5. prometheus
+- Scrape search-engine :9090 every 5s
+- Retention: 7 days / 1GB
+
+### 6. grafana
+- Pre-provisioned dashboard showing:
+  - Per-stage latency stacked bar chart
+  - Cache hit rate over time
+  - Degradation/circuit breaker events
+  - QPS and error rate
+
+---
+
+## Proto Definitions
+
+```protobuf
+// proto/recall.proto
+syntax = "proto3";
+package search;
+
+service RecallService {
+  rpc BM25Recall(RecallRequest) returns (RecallResponse);
+  rpc DenseRecall(RecallRequest) returns (RecallResponse);
+}
+
+message RecallRequest {
+  string query = 1;
+  int32 top_k = 2;
+}
+
+message RecallResponse {
+  repeated DocScore results = 1;
+  int64 latency_us = 2;
+}
+
+message DocScore {
+  string doc_id = 1;
+  float score = 2;
+  string text = 3;  // document text, needed by ranker
+}
+```
+
+```protobuf
+// proto/ranker.proto
+syntax = "proto3";
+package search;
+
+service RankService {
+  rpc CoarseRank(RankRequest) returns (RankResponse);
+  rpc FineRank(RankRequest) returns (RankResponse);
+}
+
+message RankRequest {
+  string query = 1;
+  repeated DocScore candidates = 2;
+}
+
+message RankResponse {
+  repeated DocScore results = 1;
+  int64 latency_us = 2;
+}
+```
+
+---
+
+## Project Structure
+
+```
+multi-stage-search/
+├── SPEC.md                            # This file
+├── README.md
+├── LICENSE (MIT)
+├── WORKSPACE                          # Bazel workspace
+├── docker-compose.yml
+├── .github/workflows/ci.yml
+│
+├── proto/
+│   ├── recall.proto
+│   └── ranker.proto
+│
+├── search-engine/                     # C++
+│   ├── BUILD
+│   ├── main.cpp
+│   ├── config.yaml
+│   ├── gateway/
+│   │   ├── http_handler.h / .cpp
+│   │   └── rate_limiter.h / .cpp
+│   ├── orchestrator/
+│   │   ├── search_service.h / .cpp
+│   │   └── fusion.h / .cpp
+│   ├── reranker/
+│   │   ├── mmr.h / .cpp
+│   │   ├── dedup.h / .cpp
+│   │   └── freshness.h / .cpp
+│   ├── cache/
+│   │   └── query_cache.h / .cpp
+│   ├── circuit_breaker/
+│   │   └── circuit_breaker.h / .cpp
+│   ├── metrics/
+│   │   └── stage_metrics.h / .cpp
+│   ├── Dockerfile
+│   └── tests/
+│
+├── services/
+│   ├── recall/
+│   │   ├── server.py
+│   │   ├── bm25_retriever.py
+│   │   ├── dense_retriever.py
+│   │   ├── Dockerfile
+│   │   └── requirements.txt
+│   ├── rank/
+│   │   ├── server.py
+│   │   ├── coarse_ranker.py
+│   │   ├── fine_ranker.py
+│   │   ├── Dockerfile
+│   │   └── requirements.txt
+│   └── tests/
+│
+├── monitoring/
+│   ├── prometheus.yml
+│   └── grafana/
+│       ├── provisioning/
+│       └── dashboards/
+│           └── search.json
+│
+├── benchmark/
+│   └── run_benchmark.py
+│
+├── data/
+│   └── download_msmarco.sh
+│
+├── deploy/
+│   └── hetzner_setup.sh
+│
+├── notebooks/
+│   └── cascade_metrics.ipynb
+│
+└── docs/
+    ├── architecture.md
+    └── degradation.md
+```
+
+---
+
+## Config (search-engine/config.yaml)
+
+```yaml
+server:
+  http_port: 8080
+  metrics_port: 9090
+  total_timeout_ms: 500
+
+recall:
+  bm25_addr: "recall-service:50051"
+  dense_addr: "recall-service:50051"
+  bm25_top_k: 1000
+  dense_top_k: 1000
+  parallel: true
+  timeout_ms: 50
+
+fusion:
+  method: rrf
+  rrf_k: 60
+
+coarse_rank:
+  addr: "rank-service:50052"
+  input_size: 1000
+  output_size: 100
+  timeout_ms: 120
+
+fine_rank:
+  addr: "rank-service:50052"
+  input_size: 100
+  output_size: 20
+  timeout_ms: 250
+
+rerank:
+  mmr_lambda: 0.7
+  dedup_threshold: 0.95
+  freshness_boost_days: 7
+  freshness_boost_factor: 1.2
+
+cache:
+  l1_capacity: 5000
+  l1_ttl_seconds: 60
+  l2_ttl_seconds: 300
+  redis_addr: "redis:6379"
+
+circuit_breaker:
+  fail_threshold: 5
+  recover_timeout_seconds: 10
+```
+
+---
+
+## Build Order (suggested for Claude Code)
+
+Phase 1: Proto + Python services (get data flowing first)
+  1. Proto definitions
+  2. recall-service (BM25 + Dense)
+  3. rank-service (Coarse + Fine)
+  4. Test with a Python client script
+
+Phase 2: C++ search-engine
+  5. Bazel WORKSPACE + deps
+  6. Proto codegen (C++)
+  7. orchestrator (core search logic + parallel recall)
+  8. fusion (RRF)
+  9. reranker (MMR + dedup + freshness)
+  10. cache (LRU + Redis)
+  11. circuit_breaker
+  12. gateway (HTTP handler + rate limiter)
+  13. metrics (Prometheus)
+  14. main.cpp (wire everything)
+
+Phase 3: Deployment
+  15. Dockerfiles (multi-stage build for C++)
+  16. docker-compose.yml
+  17. Monitoring (Prometheus + Grafana dashboard)
+  18. data/download_msmarco.sh
+  19. benchmark/run_benchmark.py
+  20. README.md
+
+---
+
+## Expected Performance (CPU, Hetzner CPX31)
+
+| Stage           | Candidates    | Latency  |
+|-----------------|---------------|----------|
+| Recall (parallel)| → 1000       | ~15ms    |
+| RRF Fusion      | 1000          | ~3ms     |
+| Coarse Rank     | 1000 → 100    | ~80ms    |
+| Fine Rank       | 100 → 20      | ~200ms   |
+| Rerank          | 20 → 10       | ~2ms     |
+| Overhead        |               | ~10ms    |
+| **Total**       |               | **~310ms** |
+
+Note: On GPU, Fine Rank drops to ~15ms, total < 150ms.
