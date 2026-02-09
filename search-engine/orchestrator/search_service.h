@@ -67,7 +67,7 @@ public:
                   std::shared_ptr<StageMetrics> metrics);
 
     /// Execute the full search pipeline.
-    std::vector<DocResult> search(const std::string& query, int page_size);
+    SearchResponse search(const std::string& query, int page_size);
 
 private:
     // Pipeline stages

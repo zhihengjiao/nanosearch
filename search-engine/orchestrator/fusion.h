@@ -12,6 +12,19 @@ struct DocResult {
     std::string text;
 };
 
+struct StageInfo {
+    std::string name;
+    int64_t latency_us = 0;
+    int candidates = 0;
+};
+
+struct SearchResponse {
+    std::vector<DocResult> results;
+    std::vector<StageInfo> stages;
+    int64_t total_latency_us = 0;
+    bool cache_hit = false;
+};
+
 /// Reciprocal Rank Fusion (RRF) to merge results from multiple recall sources.
 class RRFFusion {
 public:

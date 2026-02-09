@@ -36,6 +36,7 @@ RUN apt-get update && apt-get install -y \
 WORKDIR /app
 COPY --from=builder /src/bazel-bin/search-engine/search-engine /app/search-engine
 COPY search-engine/config.yaml /app/config.yaml
+COPY search-engine/static/ /app/static/
 
 EXPOSE 8080 9090
 

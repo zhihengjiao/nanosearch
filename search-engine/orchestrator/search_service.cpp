@@ -36,8 +36,9 @@ SearchService::SearchService(const SearchConfig& config,
                  config_.bm25_addr, config_.coarse_rank_addr);
 }
 
-std::vector<DocResult> SearchService::search(const std::string& query,
-                                              int page_size) {
+SearchResponse SearchService::search(const std::string& query,
+                                      int page_size) {
+    SearchResponse resp;
     auto total_start = std::chrono::steady_clock::now();
     auto deadline = total_start + std::chrono::milliseconds(config_.total_timeout_ms);
 
@@ -47,18 +48,19 @@ std::vector<DocResult> SearchService::search(const std::string& query,
     if (cached.has_value()) {
         spdlog::info("Cache hit for query={}", query);
         metrics_->inc_cache_hit("combined");
-        // Deserialize
         try {
             auto j = nlohmann::json::parse(cached.value());
-            std::vector<DocResult> results;
             for (const auto& item : j) {
-                results.push_back({
+                resp.results.push_back({
                     item["doc_id"].get<std::string>(),
                     item["score"].get<float>(),
                     item["text"].get<std::string>()
                 });
             }
-            return results;
+            resp.cache_hit = true;
+            resp.total_latency_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - total_start).count();
+            return resp;
         } catch (...) {
             spdlog::warn("Failed to deserialize cached result");
         }
@@ -72,15 +74,19 @@ std::vector<DocResult> SearchService::search(const std::string& query,
                          std::chrono::steady_clock::now() - recall_start).count();
     metrics_->record_latency("recall", static_cast<double>(recall_us));
     metrics_->record_candidates("recall", static_cast<double>(recall_results.size()));
+    resp.stages.push_back({"recall", recall_us, static_cast<int>(recall_results.size())});
 
     if (recall_results.empty()) {
         spdlog::warn("Recall returned 0 results for query={}", query);
-        return {};
+        resp.total_latency_us = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - total_start).count();
+        return resp;
     }
 
     // 3. RRF Fusion (already done in do_recall)
     // Trim to coarse input size
-    if (static_cast<int>(recall_results.size()) > config_.coarse_input_size) {
+    int recall_count = static_cast<int>(recall_results.size());
+    if (recall_count > config_.coarse_input_size) {
         recall_results.resize(config_.coarse_input_size);
     }
 
@@ -97,18 +103,17 @@ std::vector<DocResult> SearchService::search(const std::string& query,
     metrics_->record_latency("coarse_rank", static_cast<double>(coarse_us));
 
     if (coarse_results.empty()) {
-        // Degradation: use RRF scores
         spdlog::warn("Coarse rank failed, falling back to RRF scores");
         metrics_->inc_degradation("coarse_rank");
         coarse_results = recall_results;
     }
 
-    // Trim to fine input size
     if (static_cast<int>(coarse_results.size()) > config_.fine_input_size) {
         coarse_results.resize(config_.fine_input_size);
     }
     metrics_->record_candidates("coarse_rank",
                                 static_cast<double>(coarse_results.size()));
+    resp.stages.push_back({"coarse_rank", coarse_us, static_cast<int>(coarse_results.size())});
 
     // 5. Fine Rank (with graceful degradation)
     auto fine_start = std::chrono::steady_clock::now();
@@ -123,18 +128,17 @@ std::vector<DocResult> SearchService::search(const std::string& query,
     metrics_->record_latency("fine_rank", static_cast<double>(fine_us));
 
     if (fine_results.empty()) {
-        // Degradation: use coarse rank results
         spdlog::warn("Fine rank failed, falling back to coarse rank results");
         metrics_->inc_degradation("fine_rank");
         fine_results = coarse_results;
     }
 
-    // Trim to output size
     if (static_cast<int>(fine_results.size()) > config_.fine_output_size) {
         fine_results.resize(config_.fine_output_size);
     }
     metrics_->record_candidates("fine_rank",
                                 static_cast<double>(fine_results.size()));
+    resp.stages.push_back({"fine_rank", fine_us, static_cast<int>(fine_results.size())});
 
     // 6. Rerank (MMR + dedup + freshness)
     auto rerank_start = std::chrono::steady_clock::now();
@@ -144,6 +148,7 @@ std::vector<DocResult> SearchService::search(const std::string& query,
     metrics_->record_latency("rerank", static_cast<double>(rerank_us));
     metrics_->record_candidates("rerank",
                                 static_cast<double>(final_results.size()));
+    resp.stages.push_back({"rerank", rerank_us, static_cast<int>(final_results.size())});
 
     // 7. Cache result
     nlohmann::json j = nlohmann::json::array();
@@ -154,12 +159,13 @@ std::vector<DocResult> SearchService::search(const std::string& query,
     }
     cache_->put(cache_key, j.dump());
 
-    auto total_us = std::chrono::duration_cast<std::chrono::microseconds>(
-                        std::chrono::steady_clock::now() - total_start).count();
+    resp.results = std::move(final_results);
+    resp.total_latency_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                                std::chrono::steady_clock::now() - total_start).count();
     spdlog::info("Search complete: query={} results={} latency={}ms",
-                 query, final_results.size(), total_us / 1000.0);
+                 query, resp.results.size(), resp.total_latency_us / 1000.0);
 
-    return final_results;
+    return resp;
 }
 
 std::vector<DocResult> SearchService::do_recall(

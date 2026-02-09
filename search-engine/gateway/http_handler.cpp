@@ -17,6 +17,9 @@ HttpHandler::HttpHandler(std::shared_ptr<SearchService> search_service,
       rate_limiter_(rate_limit_qps, rate_limit_burst) {}
 
 void HttpHandler::serve(int port) {
+    // Serve frontend static files
+    server_.set_mount_point("/", "static");
+
     server_.Get("/search", [this](const httplib::Request& req,
                                    httplib::Response& res) {
         handle_search(req, res);
@@ -69,22 +72,30 @@ void HttpHandler::handle_search(const httplib::Request& req,
     spdlog::info("Search request: q={} page_size={}", query, page_size);
     metrics_->inc_qps("search");
 
-    auto start = std::chrono::steady_clock::now();
-
     try {
-        auto results = search_service_->search(query, page_size);
-        auto elapsed = std::chrono::steady_clock::now() - start;
-        auto latency_us = std::chrono::duration_cast<std::chrono::microseconds>(
-                              elapsed).count();
+        auto search_resp = search_service_->search(query, page_size);
 
-        metrics_->record_latency("total", static_cast<double>(latency_us));
+        metrics_->record_latency("total",
+                                 static_cast<double>(search_resp.total_latency_us));
 
         nlohmann::json response;
         response["query"] = query;
-        response["latency_ms"] = latency_us / 1000.0;
-        response["results"] = nlohmann::json::array();
+        response["latency_ms"] = search_resp.total_latency_us / 1000.0;
+        response["cache_hit"] = search_resp.cache_hit;
 
-        for (const auto& doc : results) {
+        // Per-stage breakdown
+        response["stages"] = nlohmann::json::array();
+        for (const auto& stage : search_resp.stages) {
+            response["stages"].push_back({
+                {"name", stage.name},
+                {"latency_us", stage.latency_us},
+                {"latency_ms", stage.latency_us / 1000.0},
+                {"candidates", stage.candidates}
+            });
+        }
+
+        response["results"] = nlohmann::json::array();
+        for (const auto& doc : search_resp.results) {
             response["results"].push_back({
                 {"doc_id", doc.doc_id},
                 {"score", doc.score},
